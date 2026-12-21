@@ -1,42 +1,36 @@
-.PHONY: clean install uninstall build_linux build_windows build_all
-
-TARGETS = \
-	i686-unknown-linux-gnu \
-	i686-unknown-linux-musl \
-	x86_64-unknown-linux-none \
-	x86_64-unknown-linux-gnu \
-	x86_64-unknown-linux-musl \
-	aarch64-unknown-linux-gnu \
-	aarch64-unknown-linux-musl
+.PHONY: clean install uninstall
 
 install: target/release/bRAC
-	mkdir -p ~/.local
 	mkdir -p ~/.local/bin
-	mkdir -p ~/.local/share
+	mkdir -p ~/.local/share/bRAC
+	mkdir -p ~/.local/share/applications
+
 	cp $< ~/.local/bin/bRAC
 	chmod +x ~/.local/bin/bRAC
-	mkdir ~/.local/share/bRAC -p
 	cp misc/bRAC.png ~/.local/share/bRAC/icon.png
-	./misc/create-desktop.sh > ~/.local/share/applications/ru.themixray.bRAC.desktop
+
+	version=$$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2); \
+	printf '[Desktop Entry]\n\
+Name=bRAC\n\
+Version=%s\n\
+Type=Application\n\
+Comment=better RAC client\n\
+Icon=%s/.local/share/bRAC/icon.png\n\
+Exec=%s/.local/bin/bRAC\n\
+Categories=Network;\n\
+StartupNotify=true\n\
+Terminal=false\n\
+X-GNOME-UsesNotifications=true\n' "$$version" "$$HOME" "$$HOME" \
+> ~/.local/share/applications/ru.themixray.bRAC.desktop
+
 uninstall:
 	rm -rf ~/.config/bRAC ~/.local/share/bRAC
 	rm -f ~/.local/share/applications/ru.themixray.bRAC.desktop
+	rm -f ~/.local/bin/bRAC
+
 target/release/bRAC:
 	cargo build -r
 
-build_all: build_linux build_windows
-
-build_linux:
-	mkdir -p build
-	mkdir -p build/linux
-	for target in $(TARGETS); do \
-		cargo build -r --target $$target; \
-		cp target/$$target/bRAC build/linux/$$target-bRAC; \
-	done
-
-build_windows:
-	echo "Windows build is in development!!!"
-
-clean: 
+clean:
 	cargo clean
 	rm -rf build
