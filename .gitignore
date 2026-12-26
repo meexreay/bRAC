@@ -1,6 +1,6 @@
-/target/
-/result/
-/build/
-/config.yml
-/bRAC
-/.direnv/
+target/
+result/
+build/
+config.yml
+bRAC
+.direnv/

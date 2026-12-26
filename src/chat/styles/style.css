@@ -18,6 +18,24 @@
     border-radius: 64px; 
 }
 
+.tor_label {
+    font-size: 15px;
+    font-weight: bold;
+    color: red;
+    text-shadow: 2px 2px 4px alpha(black, 0.6);
+}
+
+.reguliz {
+    font-size: 10px;
+    font-weight: bold;
+    color: blue;
+    text-shadow: 2px 2px 4px alpha(blueviolet, 0.6);
+}
+
+.tor_label_connected {
+    color: lime;
+}
+
 /* Now made with GTK Pango Markup */
 
 .message-name { font-weight: bold; }

@@ -1,19 +1,15 @@
-// TODO: REFACTOR THIS SHIT!!!!!!!!!!!!!!!
-
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::error::Error;
-use std::hash::{DefaultHasher, Hasher};
-use std::sync::atomic::AtomicU64;
-use std::sync::RwLockWriteGuard;
+use std::sync::atomic::{AtomicI64, AtomicU64};
+use std::sync::OnceLock;
 use std::sync::{atomic::Ordering, mpsc::channel, Arc, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use chrono::Local;
+use chrono::{DateTime, Local};
 
-use gtk4::gdk_pixbuf::InterpType;
-use gtk4 as gtk;
+use gtk4::glib::property::PropertySet;
+use gtk4::{self as gtk, Scale, Spinner, Switch};
 
 use gtk::gdk::{Cursor, Display, Texture};
 use gtk::gdk_pixbuf::{Pixbuf, PixbufAnimation, PixbufLoader};
@@ -27,11 +23,14 @@ use gtk::pango::WrapMode;
 use gtk::prelude::*;
 use gtk::{
     AboutDialog, Align, Application, ApplicationWindow, Box as GtkBox, Button, Calendar,
-    CheckButton, CssProvider, Entry, Fixed, GestureClick, Justification, Label, ListBox,
+    CheckButton, CssProvider, Entry, Fixed, GestureClick, Justification, Label, License, ListBox,
     Orientation, Overlay, Picture, ScrolledWindow, Settings, Window,
 };
+use tokio::runtime::Runtime;
+use tokio::time::sleep;
 
-use crate::chat::grab_avatar;
+use crate::proto::test_connection;
+use crate::BoxedError;
 
 use super::{
     config::{
@@ -52,14 +51,14 @@ struct UiModel {
     notifications: Arc<RwLock<Vec<libnotify::Notification>>>,
     #[cfg(all(not(feature = "libnotify"), not(feature = "notify-rust")))]
     notifications: Arc<RwLock<Vec<String>>>,
-    default_avatar: Pixbuf,
-    avatars: Arc<RwLock<HashMap<u64, Pixbuf>>>,
-    latest_sign: Arc<AtomicU64>
+    tor_connection: Label,
 }
 
 thread_local!(
     static GLOBAL: RefCell<Option<UiModel>> = RefCell::new(None);
 );
+
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 pub fn clear_chat_messages(ctx: Arc<Context>, messages: Vec<String>) {
     let _ = ctx
@@ -81,7 +80,7 @@ pub fn add_chat_messages(ctx: Arc<Context>, messages: Vec<String>) {
         .send((messages, false));
 }
 
-fn load_pixbuf(data: &[u8]) -> Result<Pixbuf, Box<dyn Error>> {
+fn load_pixbuf(data: &[u8]) -> Result<Pixbuf, BoxedError> {
     let loader = PixbufLoader::new();
     loader.write(data)?;
     loader.close()?;
@@ -184,8 +183,6 @@ fn open_settings(ctx: Arc<Context>, app: &Application) {
     let name_entry = gui_option_entry_setting!("Name", name, ctx, settings_vbox);
     let message_format_entry =
         gui_entry_setting!("Message Format", message_format, ctx, settings_vbox);
-    let proxy_entry = gui_option_entry_setting!("Socks5 proxy", proxy, ctx, settings_vbox);
-    let avatar_entry = gui_option_entry_setting!("Avatar", avatar, ctx, settings_vbox);
     let update_time_entry =
         gui_usize_entry_setting!("Update Time", update_time, ctx, settings_vbox);
     let oof_update_time_entry = gui_usize_entry_setting!(
@@ -214,9 +211,6 @@ fn open_settings(ctx: Arc<Context>, app: &Application) {
     let debug_logs_entry = gui_checkbox_setting!("Debug Logs", debug_logs, ctx, settings_vbox);
     let konata_size_entry =
         gui_usize_entry_setting!("Konata Size", konata_size, ctx, settings_vbox);
-    let remove_gui_shit_entry =
-        gui_checkbox_setting!("Remove Gui Shit", remove_gui_shit, ctx, settings_vbox);
-    let new_ui_enabled_entry = gui_checkbox_setting!("New UI", new_ui_enabled, ctx, settings_vbox);
 
     let scrollable = ScrolledWindow::builder()
         .child(&settings_vbox)
@@ -256,19 +250,11 @@ fn open_settings(ctx: Arc<Context>, app: &Application) {
         #[weak]
         notifications_enabled_entry,
         #[weak]
-        proxy_entry,
-        #[weak]
         debug_logs_entry,
         #[weak]
         oof_update_time_entry,
         #[weak]
         konata_size_entry,
-        #[weak]
-        remove_gui_shit_entry,
-        #[weak]
-        new_ui_enabled_entry,
-        #[weak]
-        avatar_entry,
         move |_| {
             let config = Config {
                 host: host_entry.text().to_string(),
@@ -281,15 +267,7 @@ fn open_settings(ctx: Arc<Context>, app: &Application) {
                         Some(name)
                     }
                 },
-                avatar: {
-                    let avatar = avatar_entry.text().to_string();
-
-                    if avatar.is_empty() {
-                        None
-                    } else {
-                        Some(avatar)
-                    }
-                },
+                avatar: { None },
                 message_format: message_format_entry.text().to_string(),
                 update_time: {
                     let update_time = update_time_entry.text();
@@ -336,23 +314,15 @@ fn open_settings(ctx: Arc<Context>, app: &Application) {
                     }
                 },
                 hide_my_ip: hide_my_ip_entry.is_active(),
-                remove_gui_shit: remove_gui_shit_entry.is_active(),
+                remove_gui_shit: false,
                 show_other_ip: show_other_ip_entry.is_active(),
                 chunked_enabled: chunked_enabled_entry.is_active(),
                 formatting_enabled: formatting_enabled_entry.is_active(),
                 commands_enabled: commands_enabled_entry.is_active(),
                 notifications_enabled: notifications_enabled_entry.is_active(),
-                new_ui_enabled: new_ui_enabled_entry.is_active(),
+                new_ui_enabled: false,
                 debug_logs: debug_logs_entry.is_active(),
-                proxy: {
-                    let proxy = proxy_entry.text().to_string();
-
-                    if proxy.is_empty() {
-                        None
-                    } else {
-                        Some(proxy)
-                    }
-                },
+                proxy: None,
             };
             ctx.set_config(&config);
             save_config(get_config_path(), &config);
@@ -390,27 +360,17 @@ fn open_settings(ctx: Arc<Context>, app: &Application) {
         #[weak]
         notifications_enabled_entry,
         #[weak]
-        proxy_entry,
-        #[weak]
         debug_logs_entry,
         #[weak]
         oof_update_time_entry,
         #[weak]
         konata_size_entry,
-        #[weak]
-        remove_gui_shit_entry,
-        #[weak]
-        new_ui_enabled_entry,
-        #[weak]
-        avatar_entry,
         move |_| {
             let config = Config::default();
             ctx.set_config(&config);
             save_config(get_config_path(), &config);
             host_entry.set_text(&config.host);
             name_entry.set_text(&config.name.unwrap_or_default());
-            avatar_entry.set_text(&config.avatar.unwrap_or_default());
-            proxy_entry.set_text(&config.proxy.unwrap_or_default());
             message_format_entry.set_text(&config.message_format);
             update_time_entry.set_text(&config.update_time.to_string());
             max_messages_entry.set_text(&config.max_messages.to_string());
@@ -423,8 +383,6 @@ fn open_settings(ctx: Arc<Context>, app: &Application) {
             debug_logs_entry.set_active(config.debug_logs);
             oof_update_time_entry.set_text(&config.oof_update_time.to_string());
             konata_size_entry.set_text(&config.konata_size.to_string());
-            remove_gui_shit_entry.set_active(config.remove_gui_shit);
-            new_ui_enabled_entry.set_active(config.new_ui_enabled);
         }
     ));
     let window = Window::builder()
@@ -493,24 +451,10 @@ fn build_menu(ctx: Arc<Context>, app: &Application) {
                 move |_, _, _| {
                     AboutDialog::builder()
                         .application(&app)
-                        .authors(["MeexReay"])
-                        .license(
-                            "        DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE 
-                    Version 2, December 2004 
-
- Copyright (C) 2004 Sam Hocevar <sam@hocevar.net> 
-
- Everyone is permitted to copy and distribute verbatim or modified 
- copies of this license document, and changing it is allowed as long 
- as the name is changed. 
-
-            DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE 
-   TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION 
-
-  0. You just DO WHAT THE FUCK YOU WANT TO.",
-                        )
+                        .authors(["Meexreay"])
+                        .license_type(License::Gpl30)
                         .comments("better RAC client")
-                        .website("https://github.com/MeexReay/bRAC")
+                        .website("https://github.com/meexreay/bRAC")
                         .website_label("source code")
                         .logo(&Texture::for_pixbuf(
                             &load_pixbuf(include_bytes!("images/icon.png")).unwrap(),
@@ -528,7 +472,7 @@ fn build_ui(ctx: Arc<Context>, app: &Application) -> UiModel {
         settings.is_gtk_application_prefer_dark_theme()
             || settings
                 .gtk_theme_name()
-                .map(|o| o.to_lowercase().contains("dark"))
+                .map(|o| !o.to_lowercase().contains("light"))
                 .unwrap_or_default()
     } else {
         false
@@ -544,17 +488,18 @@ fn build_ui(ctx: Arc<Context>, app: &Application) -> UiModel {
 
     widget_box.set_css_classes(&["widget_box"]);
 
-    let remove_gui_shit = ctx.config(|c| c.remove_gui_shit);
+    let calendar = Calendar::builder()
+        .css_classes(["calendar"])
+        .show_heading(false)
+        .can_target(false)
+        .build();
 
-    if !remove_gui_shit {
-        widget_box.append(
-            &Calendar::builder()
-                .css_classes(["calendar"])
-                .show_heading(false)
-                .can_target(false)
-                .build(),
-        );
-    }
+    widget_box.append(&calendar);
+
+    let scroll_list = ScrolledWindow::builder()
+        .max_content_width(300)
+        .min_content_width(100)
+        .build();
 
     let server_list_vbox = GtkBox::new(Orientation::Vertical, 5);
 
@@ -586,80 +531,248 @@ fn build_ui(ctx: Arc<Context>, app: &Application) -> UiModel {
 
     server_list_vbox.append(&Label::builder().label("Server List:").build());
 
-    server_list_vbox.append(&server_list);
+    scroll_list.set_child(Some(&server_list));
+    server_list_vbox.append(&scroll_list);
+
+    let switch = Switch::new();
+    switch.set_active(false);
+    switch.set_tooltip_text(Some("to enable regulator press the switch"));
+
+    server_list_vbox.append(&switch);
 
     widget_box.append(&server_list_vbox);
 
-    if !remove_gui_shit {
-        let fixed = Fixed::new();
-        fixed.set_can_target(false);
+    let fixed = Fixed::new();
 
-        let konata_size = ctx.config(|c| c.konata_size) as i32;
+    fixed.set_can_target(false);
+    fixed.set_halign(Align::End);
 
-        let konata =
-            Picture::for_pixbuf(&load_pixbuf(include_bytes!("images/konata.png")).unwrap());
-        konata.set_size_request(174 * konata_size / 100, 127 * konata_size / 100);
+    let fixed2 = Fixed::new();
 
-        fixed.put(
-            &konata,
-            (499 - 174 * konata_size / 100) as f64,
-            (131 - 127 * konata_size / 100) as f64,
-        );
+    fixed2.set_halign(Align::Start);
 
-        let logo_gif = include_bytes!("images/logo.gif");
+    // add fabulous konata picture
+    let konata_size = ctx.config(|c| c.konata_size) as i32;
 
-        let logo = Picture::for_pixbuf(&load_pixbuf(logo_gif).unwrap());
-        logo.set_size_request(152 * konata_size / 100, 64 * konata_size / 100);
+    let konata = Picture::for_pixbuf(&load_pixbuf(include_bytes!("images/konata.png")).unwrap());
+    konata.set_size_request(174 * konata_size / 100, 127 * konata_size / 100);
 
-        let logo_anim = PixbufAnimation::from_stream(
-            &MemoryInputStream::from_bytes(&glib::Bytes::from(logo_gif)),
-            None::<&gio::Cancellable>,
-        )
-        .unwrap()
-        .iter(Some(SystemTime::now()));
+    fixed.put(
+        &konata,
+        (499 - 174 * konata_size / 100) as f64,
+        (131 - 127 * konata_size / 100) as f64,
+    );
 
-        timeout_add_local(Duration::from_millis(30), {
-            let logo = logo.clone();
-            let logo_anim = logo_anim.clone();
-            let ctx = ctx.clone();
+    // logo of amazing bRAC
+    let logo_gif = include_bytes!("images/logo.gif");
 
-            move || {
-                if ctx.is_focused.load(Ordering::SeqCst) {
-                    logo.set_pixbuf(Some(&logo_anim.pixbuf()));
-                    logo_anim.advance(SystemTime::now());
+    let logo = Picture::for_pixbuf(&load_pixbuf(logo_gif).unwrap());
+    logo.set_size_request(152 * konata_size / 100, 64 * konata_size / 100);
+
+    let logo_anim = PixbufAnimation::from_stream(
+        &MemoryInputStream::from_bytes(&glib::Bytes::from(logo_gif)),
+        None::<&gio::Cancellable>,
+    )
+    .unwrap()
+    .iter(Some(SystemTime::now()));
+
+    let aaa2 = Arc::new(AtomicI64::new(0));
+    let addd = Arc::new(AtomicI64::new(0));
+
+    timeout_add_local(Duration::from_millis(30), {
+        let logo = logo.clone();
+        let logo_anim = logo_anim.clone();
+        let ctx = ctx.clone();
+        let aaa2 = aaa2.clone();
+        let addd = addd.clone();
+
+        move || {
+            if ctx.is_focused.load(Ordering::SeqCst) {
+                let mut time = SystemTime::now();
+                let to_add = addd.fetch_add(aaa2.load(Ordering::SeqCst), Ordering::SeqCst);
+                if to_add.is_negative() {
+                    time = time
+                        .checked_sub(Duration::from_millis(-to_add as u64))
+                        .unwrap();
+                } else {
+                    time = time
+                        .checked_add(Duration::from_millis(to_add as u64))
+                        .unwrap();
                 }
+
+                logo.set_pixbuf(Some(&logo_anim.pixbuf()));
+                logo_anim.advance(time);
+            }
+            ControlFlow::Continue
+        }
+    });
+
+    // positioning logo by using konata size
+    // very!
+    // 262, 4
+    fixed.put(
+        &logo,
+        (436 - 174 * konata_size / 100) as f64,
+        (131 - 127 * konata_size / 100) as f64,
+    );
+
+    // add a time to not sit in bRAC tooooo much)
+    let time = Label::builder()
+        .label(&Local::now().format("%H:%M").to_string())
+        .justify(Justification::Right)
+        .css_classes(["time"])
+        .build();
+
+    timeout_add_local(Duration::from_secs(1), {
+        let time = time.clone();
+        let addd = addd.clone();
+
+        move || {
+            let mut time2 = SystemTime::now();
+            let to_add = addd.load(Ordering::SeqCst) * 10;
+            if to_add.is_negative() {
+                time2 = time2
+                    .checked_sub(Duration::from_millis(-to_add as u64))
+                    .unwrap();
+            } else {
+                time2 = time2
+                    .checked_add(Duration::from_millis(to_add as u64))
+                    .unwrap();
+            }
+            let local: DateTime<Local> = time2.into();
+
+            time.set_label(&local.format("%H:%M").to_string());
+
+            ControlFlow::Continue
+        }
+    });
+
+    fixed.put(&time, 432.0, 4.0);
+
+    // we need to see if our connection in connectetd!
+    let tor_loading = Spinner::builder()
+        .css_classes(["spinner"])
+        .spinning(true)
+        .build();
+    tor_loading.set_size_request(100, 100);
+
+    let tor_loading_text = Label::builder()
+        .label("TOR CONNECTION")
+        .justify(Justification::Center)
+        .css_classes(["tor_label"])
+        .build();
+
+    timeout_add_local(Duration::from_secs(1), {
+        let tor_loading = tor_loading.clone();
+        let tor_loading_text = tor_loading_text.clone();
+        let ctx = ctx.clone();
+
+        move || {
+            let size = 100 - (ctx.tor_client.bootstrap_status().as_frac() * 100.0) as i32;
+            tor_loading.set_size_request(size, size);
+            tor_loading_text.set_label(&format!(
+                "TOR: {}/100",
+                (ctx.tor_client.bootstrap_status().as_frac() * 100.0) as i32
+            ));
+
+            if ctx.tor_client.bootstrap_status().ready_for_traffic() {
+                tor_loading.set_visible(false);
+                tor_loading_text.set_label(&format!(
+                    "tor connected!\n{}",
+                    &ctx.tested_address.read().unwrap()
+                ));
+                tor_loading_text.set_css_classes(&["tor_label", "tor_label_connected"]);
+                ControlFlow::Break
+            } else {
                 ControlFlow::Continue
             }
-        });
+        }
+    });
 
-        // 262, 4
-        fixed.put(
-            &logo,
-            (436 - 174 * konata_size / 100) as f64,
-            (131 - 127 * konata_size / 100) as f64,
-        );
+    fixed2.put(&tor_loading, 400.0, 0.0);
+    fixed.put(
+        &tor_loading_text,
+        (456 - 174 * konata_size / 100) as f64,
+        (200 - 127 * konata_size / 100) as f64,
+    );
 
-        let time = Label::builder()
-            .label(&Local::now().format("%H:%M").to_string())
-            .justify(Justification::Right)
-            .css_classes(["time"])
-            .build();
+    let regulator_text = Label::builder()
+        .label("SLIDERS!!\n(use to regulate)")
+        .justify(Justification::Center)
+        .css_classes(["reguliz"])
+        .visible(false)
+        .build();
 
-        timeout_add_local(Duration::from_secs(1), {
-            let time = time.clone();
+    fixed2.put(&regulator_text, 80.0, 45.0);
 
-            move || {
-                time.set_label(&Local::now().format("%H:%M").to_string());
+    // We should have a way to change bRAC size and speed immediately and nicely
+    let logo_scale = Scale::builder()
+        .tooltip_text("size")
+        .hexpand(true)
+        .vexpand(false)
+        .build();
 
-                ControlFlow::Continue
-            }
-        });
+    logo_scale.add_mark(0.0, gtk4::PositionType::Top, Some("lil"));
+    logo_scale.add_mark(50.0, gtk4::PositionType::Top, Some("mid"));
+    logo_scale.add_mark(100.0, gtk4::PositionType::Top, Some("big"));
+    logo_scale.set_range(0.0, 100.0);
+    logo_scale.set_value(50.0);
+    logo_scale.set_size_request(150, 20);
+    logo_scale.set_visible(false);
 
-        fixed.put(&time, 432.0, 4.0);
-        fixed.set_halign(Align::End);
+    fixed2.put(&logo_scale, 10.0, 0.0);
 
-        widget_box_overlay.add_overlay(&fixed);
-    }
+    let logo_speed = Scale::builder()
+        .tooltip_text("speed")
+        .hexpand(true)
+        .vexpand(false)
+        .build();
+    logo_speed.add_mark(0.0, gtk4::PositionType::Bottom, Some("slow"));
+    logo_speed.add_mark(50.0, gtk4::PositionType::Bottom, Some("mid"));
+    logo_speed.add_mark(100.0, gtk4::PositionType::Bottom, Some("fast"));
+    logo_speed.set_range(0.0, 100.0);
+    logo_speed.set_value(50.0);
+    logo_speed.set_size_request(150, 20);
+    logo_speed.set_visible(false);
+
+    fixed2.put(&logo_speed, 0.0, 70.0);
+
+    logo_speed.connect_value_changed({
+        let aaa2 = aaa2.clone();
+        let addd = addd.clone();
+
+        move |v| {
+            aaa2.set((v.value() * 60.0 / 100.0 - 30.0) as i64);
+            addd.set(0);
+        }
+    });
+    logo_scale.connect_value_changed({
+        let konata_size = konata_size.clone();
+
+        move |v| {
+            logo.set_size_request(
+                (152 * konata_size) * ((v.value() + 1.0) * 2.0) as i32 / 10000,
+                (64 * konata_size) * ((v.value() + 1.0) * 2.0) as i32 / 10000,
+            );
+        }
+    });
+
+    switch.connect_active_notify({
+        let logo_speed = logo_speed.clone();
+        let logo_scale = logo_scale.clone();
+        let regulator_text = regulator_text.clone();
+
+        move |v| {
+            logo_speed.set_visible(v.is_active());
+            logo_scale.set_visible(v.is_active());
+            regulator_text.set_visible(v.is_active());
+            calendar.set_opacity(if v.is_active() { 0.0 } else { 1.0 });
+        }
+    });
+
+    // ok
+    widget_box_overlay.add_overlay(&fixed);
+    widget_box_overlay.add_overlay(&fixed2);
 
     widget_box_overlay.set_child(Some(&widget_box));
 
@@ -717,12 +830,15 @@ fn build_ui(ctx: Arc<Context>, app: &Application) -> UiModel {
 
             thread::spawn({
                 move || {
-                    if let Err(e) = on_send_message(ctx.clone(), &text) {
-                        if ctx.config(|o| o.debug_logs) {
-                            let msg = format!("Send message error: {}", e.to_string()).to_string();
-                            add_chat_messages(ctx.clone(), vec![msg]);
+                    runtime().block_on(async move {
+                        if let Err(e) = on_send_message(ctx.clone(), &text).await {
+                            if ctx.config(|o| o.debug_logs) {
+                                let msg =
+                                    format!("Send message error: {}", e.to_string()).to_string();
+                                add_chat_messages(ctx.clone(), vec![msg]);
+                            }
                         }
-                    }
+                    })
                 }
             });
         }
@@ -744,12 +860,15 @@ fn build_ui(ctx: Arc<Context>, app: &Application) -> UiModel {
 
             thread::spawn({
                 move || {
-                    if let Err(e) = on_send_message(ctx.clone(), &text) {
-                        if ctx.config(|o| o.debug_logs) {
-                            let msg = format!("Send message error: {}", e.to_string()).to_string();
-                            add_chat_messages(ctx.clone(), vec![msg]);
+                    runtime().block_on(async move {
+                        if let Err(e) = on_send_message(ctx.clone(), &text).await {
+                            if ctx.config(|o| o.debug_logs) {
+                                let msg =
+                                    format!("Send message error: {}", e.to_string()).to_string();
+                                add_chat_messages(ctx.clone(), vec![msg]);
+                            }
                         }
-                    }
+                    })
                 }
             });
         }
@@ -813,9 +932,7 @@ fn build_ui(ctx: Arc<Context>, app: &Application) -> UiModel {
         notifications: Arc::new(RwLock::new(Vec::<libnotify::Notification>::new())),
         #[cfg(all(not(feature = "libnotify"), not(feature = "notify-rust")))]
         notifications: Arc::new(RwLock::new(Vec::<String>::new())),
-        default_avatar: load_pixbuf(include_bytes!("images/avatar.png")).unwrap(),
-        avatars: Arc::new(RwLock::new(HashMap::new())),
-        latest_sign: Arc::new(AtomicU64::new(0))
+        tor_connection: tor_loading_text,
     }
 }
 
@@ -838,7 +955,7 @@ fn setup(_: &Application, ctx: Arc<Context>, ui: UiModel) {
                 thread::spawn({
                     let ctx = ctx.clone();
                     move || {
-                        make_recv_tick(ctx.clone());
+                        runtime().block_on(make_recv_tick(ctx.clone()));
                     }
                 });
 
@@ -878,7 +995,6 @@ fn setup(_: &Application, ctx: Arc<Context>, ui: UiModel) {
                                 }
                             }
                             for message in messages.iter() {
-                                prepare_avatar(&mut ui.avatars.write().unwrap(), message); // TODO: fuck
                                 on_add_message(ctx.clone(), &ui, message.to_string(), !clear);
                             }
                         }
@@ -1063,180 +1179,6 @@ fn get_message_box(
     hbox
 }
 
-fn prepare_avatar(avatars: &mut RwLockWriteGuard<'_, HashMap<u64, Pixbuf>>, message: &str) {
-    if let Some(url) = grab_avatar(message) {
-        let mut hasher = DefaultHasher::new();
-        hasher.write(url.as_bytes());
-        let id = hasher.finish();
-
-        if !avatars.contains_key(&id) {
-            let Ok(data) = reqwest::blocking::get(&url).and_then(|o| o.bytes()) else { 
-                return 
-            };
-            let Ok(pixbuf) = load_pixbuf(&data.to_vec()) else { 
-                return 
-            };
-            let Some(pixbuf) = pixbuf.scale_simple(32, 32, InterpType::Bilinear) else { 
-                return 
-            };
-            avatars.insert(id, pixbuf);
-        }
-    }
-}
-
-fn get_avatar_or_default(ui: &UiModel, url: &str) -> Pixbuf {
-    let mut hasher = DefaultHasher::new();
-    hasher.write(url.as_bytes());
-    let id = hasher.finish();
-
-    if let Some(pixbuf) = ui.avatars.read().unwrap().get(&id) {
-        pixbuf.clone() // FIXME: cloning pixbufs is a dangerous shit
-    } else {
-        ui.default_avatar.clone()
-    }
-}
-
-fn get_new_message_box(
-    ctx: Arc<Context>,
-    ui: &UiModel,
-    message: String,
-    notify: bool,
-    formatting_enabled: bool
-) -> Overlay {
-    // TODO: softcode these colors
-
-    let (ip_color, date_color, text_color) = if ui.is_dark_theme {
-        ("#494949", "#929292", "#FFFFFF")
-    } else {
-        ("#585858", "#292929", "#000000")
-    };
-
-    let latest_sign = ui.latest_sign.load(Ordering::SeqCst);
-
-    let (date, ip, content, name, color, avatar) =
-        if let (true, Some((date, ip, content, nick, avatar))) =
-            (formatting_enabled, parse_message(message.clone()))
-        {
-            
-            (
-                date,
-                ip,
-                content,
-                nick.as_ref()
-                    .map(|o| o.0.to_string())
-                    .unwrap_or("System".to_string()),
-                nick.as_ref()
-                    .map(|o| o.1.to_string())
-                    .unwrap_or("#DDDDDD".to_string()),
-                avatar
-                    .map(|o| get_avatar_or_default(ui, &o))
-                    .unwrap_or(ui.default_avatar.clone()),
-            )
-        } else {
-            (
-                Local::now().format("%d.%m.%Y %H:%M").to_string(),
-                None,
-                message,
-                "System".to_string(),
-                "#DDDDDD".to_string(),
-                ui.default_avatar.clone(),
-            )
-        };
-    
-    if notify && !ui.window.is_active() {
-        if ctx.config(|o| o.chunked_enabled) {
-            send_notification(
-                ctx.clone(),
-                ui,
-                &if name == "System" { 
-                    "System Message".to_string()
-                } else { 
-                    format!("{}'s Message", name)
-                },
-                &glib::markup_escape_text(&content),
-            );
-        }
-    }
-
-    let sign = get_message_sign(&name, &date);
-
-    let squashed = latest_sign == sign;
-
-    ui.latest_sign.store(sign, Ordering::SeqCst);
-
-    let overlay = Overlay::new();
-
-    if !squashed {
-        let fixed = Fixed::new();
-        fixed.set_can_target(false);
-
-        let avatar_picture = Picture::for_pixbuf(&avatar);
-        avatar_picture.set_css_classes(&["message-avatar"]);
-        avatar_picture.set_vexpand(false);
-        avatar_picture.set_hexpand(false);
-        avatar_picture.set_valign(Align::Start);
-        avatar_picture.set_halign(Align::Start);
-        avatar_picture.set_size_request(32, 32);
-
-        fixed.put(&avatar_picture, 0.0, 4.0);
-
-        overlay.add_overlay(&fixed);
-    }
-
-    let vbox = GtkBox::new(Orientation::Vertical, 2);
-
-    if !squashed {
-        vbox.append(&Label::builder()
-            .label(format!(
-                "<span color=\"{color}\">{}</span> <span color=\"{date_color}\">{}</span> <span color=\"{ip_color}\">{}</span>", 
-                glib::markup_escape_text(&name), 
-                glib::markup_escape_text(&date),
-                glib::markup_escape_text(&ip.unwrap_or_default()),
-            ))
-            .halign(Align::Start)
-            .valign(Align::Start)
-            .selectable(true)
-            .wrap(true)
-            .wrap_mode(WrapMode::WordChar)
-            .use_markup(true)
-            .build());
-    }
-
-    vbox.append(&Label::builder()
-        .label(format!(
-            "<span color=\"{text_color}\">{}</span>", 
-            glib::markup_escape_text(&content)
-        ))
-        .halign(Align::Start)
-        .hexpand(true)
-        .selectable(true)
-        .wrap(true)
-        .wrap_mode(WrapMode::WordChar)
-        .use_markup(true)
-        .build());
-
-    vbox.set_margin_start(37);
-    vbox.set_hexpand(true);
-
-    overlay.set_child(Some(&vbox));
-
-    if !squashed {
-        overlay.set_margin_top(7);
-    } else {
-        overlay.set_margin_top(2);
-    }
-
-    overlay
-}
-
-// creates sign that expires in 0-20 minutes
-fn get_message_sign(name: &str, date: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    hasher.write(name.as_bytes());
-    hasher.write(date[..date.len()-2].as_bytes());
-    hasher.finish()
-}
-
 /// returns message sign
 fn on_add_message(ctx: Arc<Context>, ui: &UiModel, message: String, notify: bool) {
     let notify = notify && ctx.config(|c| c.notifications_enabled);
@@ -1255,11 +1197,13 @@ fn on_add_message(ctx: Arc<Context>, ui: &UiModel, message: String, notify: bool
         return;
     }
 
-    if ctx.config(|o| o.new_ui_enabled) {
-        ui.chat_box.append(&get_new_message_box(ctx.clone(), ui, message, notify, formatting_enabled));
-    } else {
-        ui.chat_box.append(&get_message_box(ctx.clone(), ui, message, notify, formatting_enabled));
-    };
+    ui.chat_box.append(&get_message_box(
+        ctx.clone(),
+        ui,
+        message,
+        notify,
+        formatting_enabled,
+    ));
 
     timeout_add_local_once(Duration::from_millis(1000), move || {
         GLOBAL.with(|global| {
@@ -1272,33 +1216,67 @@ fn on_add_message(ctx: Arc<Context>, ui: &UiModel, message: String, notify: bool
     });
 }
 
-fn make_recv_tick(ctx: Arc<Context>) {
-    if let Err(e) = recv_tick(ctx.clone()) {
+async fn make_recv_tick(ctx: Arc<Context>) {
+    if let Err(e) = recv_tick(ctx.clone()).await {
         if ctx.config(|o| o.debug_logs) {
             let _ = print_message(
                 ctx.clone(),
                 format!("Print messages error: {}", e.to_string()).to_string(),
             );
         }
-        thread::sleep(Duration::from_secs(1));
     }
 }
 
 fn run_recv_loop(ctx: Arc<Context>) {
-    thread::spawn(move || loop {
-        make_recv_tick(ctx.clone());
+    runtime().spawn({
+        let ctx = ctx.clone();
 
-        thread::sleep(Duration::from_millis(
-            if ctx.is_focused.load(Ordering::SeqCst) {
-                ctx.config(|o| o.update_time) as u64
-            } else {
-                ctx.config(|o| o.oof_update_time) as u64
-            },
-        ));
+        async move {
+            loop {
+                if ctx.tor_client.bootstrap_status().ready_for_traffic() {
+                    if let Ok(addr) = test_connection(ctx.tor_client.clone()).await {
+                        *(ctx.tested_address.write().unwrap()) = addr.clone();
+                        timeout_add_once(Duration::ZERO, {
+                            move || {
+                                GLOBAL.with(|global| {
+                                    if let Some(ui) = &*global.borrow() {
+                                        ui.tor_connection
+                                            .set_label(&format!("tor connected!\n{}", &addr));
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+
+                sleep(Duration::from_secs(5)).await;
+            }
+        }
+    });
+
+    runtime().spawn(async move {
+        loop {
+            make_recv_tick(ctx.clone()).await;
+
+            sleep(Duration::from_millis(
+                if ctx.is_focused.load(Ordering::SeqCst) {
+                    ctx.config(|o| o.update_time) as u64
+                } else {
+                    ctx.config(|o| o.oof_update_time) as u64
+                },
+            ))
+            .await;
+        }
     });
 }
 
-pub fn run_main_loop(ctx: Arc<Context>) {
+fn runtime() -> &'static Runtime {
+    RUNTIME.get().unwrap()
+}
+
+pub fn run_main_loop(ctx: Arc<Context>, rt: Runtime) {
+    RUNTIME.set(rt).expect("unable to set runtime");
+
     #[cfg(feature = "libnotify")]
     {
         libnotify::init("ru.themixray.bRAC").expect("libnotify init error");

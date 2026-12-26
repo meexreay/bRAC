@@ -4,6 +4,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(feature = "gtk")]
+use crate::BoxedError;
 use crate::connect_rac;
 
 use super::proto::{connect, read_messages, register_user, send_message, send_message_auth};
@@ -49,10 +51,8 @@ lazy_static! {
     ];
 
     pub static ref SERVER_LIST: Vec<String> = vec![
-        "wracs://meex.lol:11234".to_string(),
-        "rac://meex.lol".to_string(),
-        "wracs://meex.lol".to_string(),
-        "rac://91.192.22.20".to_string()
+        "kfm55m6sljv652laebimsrteky6y3l76ywuwi6grbubyykbg7cyhojyd.onion".to_string(),
+        "91.192.22.20".to_string()
     ];
 }
 
@@ -66,7 +66,7 @@ pub fn sanitize_text(input: &str) -> String {
 }
 
 #[cfg(feature = "gtk")]
-pub fn add_message(ctx: Arc<Context>, message: &str) -> Result<(), Box<dyn Error>> {
+pub fn add_message(ctx: Arc<Context>, message: &str) -> Result<(), BoxedError> {
     for i in message.split("\n").map(|o| o.to_string()) {
         print_message(ctx.clone(), i)?;
     }
@@ -74,7 +74,7 @@ pub fn add_message(ctx: Arc<Context>, message: &str) -> Result<(), Box<dyn Error
 }
 
 #[cfg(feature = "gtk")]
-pub fn on_command(ctx: Arc<Context>, command: &str) -> Result<(), Box<dyn Error>> {
+pub async fn on_command(ctx: Arc<Context>, command: &str) -> Result<(), BoxedError> {
     let command = command.trim_start_matches("/");
     let (command, args) = command.split_once(" ").unwrap_or((&command, ""));
     let args = args.split(" ").collect::<Vec<&str>>();
@@ -85,7 +85,7 @@ pub fn on_command(ctx: Arc<Context>, command: &str) -> Result<(), Box<dyn Error>
         };
         let times = times.parse()?;
         for _ in 0..times {
-            send_message(connect_rac!(ctx), "\r")?;
+            send_message(connect_rac!(ctx), "\r").await?;
         }
     } else if command == "spam" {
         let Some(times) = args.get(0) else {
@@ -94,7 +94,7 @@ pub fn on_command(ctx: Arc<Context>, command: &str) -> Result<(), Box<dyn Error>
         let times = times.parse()?;
         let msg = args[1..].join(" ");
         for _ in 0..times {
-            send_message(connect_rac!(ctx), &("\r".to_string() + &msg))?;
+            send_message(connect_rac!(ctx), &("\r".to_string() + &msg)).await?;
         }
     } else if command == "help" {
         add_message(ctx.clone(), HELP_MESSAGE)?;
@@ -104,7 +104,7 @@ pub fn on_command(ctx: Arc<Context>, command: &str) -> Result<(), Box<dyn Error>
             return Ok(());
         };
 
-        match register_user(connect_rac!(ctx), &ctx.name(), pass) {
+        match register_user(connect_rac!(ctx), &ctx.name(), pass).await {
             Ok(true) => {
                 add_message(ctx.clone(), "you was registered successfully bro")?;
                 *ctx.registered.write().unwrap() = Some(pass.to_string());
@@ -127,7 +127,7 @@ pub fn on_command(ctx: Arc<Context>, command: &str) -> Result<(), Box<dyn Error>
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
         );
 
-        send_message(connect_rac!(ctx), &message)?;
+        send_message(connect_rac!(ctx), &message).await?;
 
         let start = SystemTime::now();
 
@@ -137,7 +137,7 @@ pub fn on_command(ctx: Arc<Context>, command: &str) -> Result<(), Box<dyn Error>
                 ctx.config(|o| o.max_messages),
                 before,
                 ctx.config(|o| o.chunked_enabled),
-            )
+            ).await
             .ok()
             .flatten();
 
@@ -187,14 +187,14 @@ pub fn prepare_message(ctx: Arc<Context>, message: &str) -> String {
 }
 
 #[cfg(feature = "gtk")]
-pub fn print_message(ctx: Arc<Context>, message: String) -> Result<(), Box<dyn Error>> {
+pub fn print_message(ctx: Arc<Context>, message: String) -> Result<(), BoxedError> {
     ctx.add_message(ctx.config(|o| o.max_messages), vec![message.clone()]);
     add_chat_messages(ctx.clone(), vec![message]);
     Ok(())
 }
 
 #[cfg(feature = "gtk")]
-pub fn recv_tick(ctx: Arc<Context>) -> Result<(), Box<dyn Error>> {
+pub async fn recv_tick(ctx: Arc<Context>) -> Result<(), BoxedError> {
     let last_size = ctx.packet_size();
 
     match read_messages(
@@ -202,8 +202,11 @@ pub fn recv_tick(ctx: Arc<Context>) -> Result<(), Box<dyn Error>> {
         ctx.config(|o| o.max_messages),
         ctx.packet_size(),
         ctx.config(|o| o.chunked_enabled),
-    ) {
+    ).await {
         Ok(Some((messages, size))) => {
+            if (size == ctx.packet_size()) {
+                return Ok(())
+            }
             if ctx.config(|o| o.chunked_enabled) {
                 ctx.add_messages_packet(ctx.config(|o| o.max_messages), messages.clone(), size);
                 if last_size == 0 {
@@ -231,9 +234,9 @@ pub fn recv_tick(ctx: Arc<Context>) -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(feature = "gtk")]
-pub fn on_send_message(ctx: Arc<Context>, message: &str) -> Result<(), Box<dyn Error>> {
+pub async fn on_send_message(ctx: Arc<Context>, message: &str) -> Result<(), BoxedError> {
     if message.starts_with("/") && ctx.config(|o| o.commands_enabled) {
-        on_command(ctx.clone(), &message)?;
+        on_command(ctx.clone(), &message).await?;
     } else {
         let mut message = prepare_message(
             ctx.clone(),
@@ -247,9 +250,9 @@ pub fn on_send_message(ctx: Arc<Context>, message: &str) -> Result<(), Box<dyn E
         }
 
         if let Some(password) = ctx.registered.read().unwrap().clone() {
-            send_message_auth(connect_rac!(ctx), &ctx.name(), &password, &message)?;
+            send_message_auth(connect_rac!(ctx), &ctx.name(), &password, &message).await?;
         } else {
-            send_message(connect_rac!(ctx), &message)?;
+            send_message(connect_rac!(ctx), &message).await?;
         }
     }
 

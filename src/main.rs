@@ -1,11 +1,66 @@
-use std::sync::Arc;
+use std::{error::Error, sync::Arc};
 
+use arti_client::{BootstrapBehavior, TorClient, TorClientConfig, config::CfgPath};
 use bRAC::chat::{
-    config::{get_config_path, load_config, Args},
-    ctx::Context,
+    config::{Args, Config, get_config_path, load_config}, ctx::Context,
 };
 use bRAC::proto::{connect, read_messages, send_message};
 use clap::Parser;
+use tokio::runtime::Runtime;
+use tor_rtcompat::PreferredRuntime;
+
+async fn create_tor_client() -> Result<Arc<TorClient<PreferredRuntime>>, Box<dyn Error>> {
+    let mut config = TorClientConfig::builder();
+    config.storage().cache_dir(CfgPath::new("/tmp/arti-cache".to_string()));
+    config.storage().state_dir(CfgPath::new("/tmp/arti".to_string()));
+    let tor_client = TorClient::builder()
+        .config(config.build()?)
+        .bootstrap_behavior(BootstrapBehavior::Manual)
+        .create_unbootstrapped()?;
+
+    tokio::spawn({
+        let tor_client = tor_client.clone();
+        async move { 
+            while let Err(e) = tor_client.bootstrap().await {
+                eprintln!("unable to bootstrap -> {e:?}");
+            }
+        }
+    });
+
+    Ok(tor_client)
+}
+
+async fn startup_stuff(config: Config, args: Args) -> Option<Arc<Context>> {
+    let tor_client = create_tor_client().await.expect("unable to create tor client");
+
+    if args.read_messages {
+        let mut stream =
+            connect(&config.host, tor_client.clone()).await.expect("Error reading message");
+
+        print!(
+            "{}",
+            read_messages(&mut stream, config.max_messages, 0, false).await
+                .ok()
+                .flatten()
+                .expect("Error reading messages")
+                .0
+                .join("\n")
+        );
+    }
+
+    if let Some(message) = &args.send_message {
+        let mut stream =
+            connect(&config.host, tor_client.clone()).await.expect("Error sending message");
+
+        send_message(&mut stream, message).await.expect("Error sending message");
+    }
+
+    if args.send_message.is_some() || args.read_messages {
+        return None;
+    }
+
+    Some(Arc::new(Context::new(&config, tor_client)))
+}
 
 fn main() {
     let args = Args::parse();
@@ -21,37 +76,15 @@ fn main() {
 
     args.patch_config(&mut config);
 
-    if args.read_messages {
-        let mut stream =
-            connect(&config.host, config.proxy.clone()).expect("Error reading message");
+    let rt = Runtime::new().unwrap();
 
-        print!(
-            "{}",
-            read_messages(&mut stream, config.max_messages, 0, false)
-                .ok()
-                .flatten()
-                .expect("Error reading messages")
-                .0
-                .join("\n")
-        );
-    }
+    let context = rt.block_on(startup_stuff(config, args));
 
-    if let Some(message) = &args.send_message {
-        let mut stream =
-            connect(&config.host, config.proxy.clone()).expect("Error sending message");
-
-        send_message(&mut stream, message).expect("Error sending message");
-    }
-
-    if args.send_message.is_some() || args.read_messages {
-        return;
-    }
-
-    #[cfg(feature = "gtk")]
-    {
-        let ctx = Arc::new(Context::new(&config));
-
-        use bRAC::chat::run_main_loop;
-        run_main_loop(ctx.clone());
+    if let Some(context) = context {
+        #[cfg(feature = "gtk")]
+        {
+            use bRAC::chat::run_main_loop;
+            run_main_loop(context.clone(), rt);
+        }
     }
 }

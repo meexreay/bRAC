@@ -21,7 +21,7 @@ pub fn default_konata_size() -> usize {
     100
 }
 pub fn default_host() -> String {
-    "wracs://meex.lol".to_string()
+    "kfm55m6sljv652laebimsrteky6y3l76ywuwi6grbubyykbg7cyhojyd.onion".to_string()
 }
 pub fn default_message_format() -> String {
     MESSAGE_FORMAT.to_string()

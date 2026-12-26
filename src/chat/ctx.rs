@@ -5,6 +5,8 @@ use std::sync::{
 };
 
 use rand::random;
+use arti_client::TorClient;
+use tor_rtcompat::PreferredRuntime;
 
 use super::config::Config;
 
@@ -16,10 +18,12 @@ pub struct Context {
     pub packet_size: AtomicUsize,
     pub name: RwLock<String>,
     pub is_focused: AtomicBool,
+    pub tor_client: Arc<TorClient<PreferredRuntime>>,
+    pub tested_address: RwLock<String>,
 }
 
 impl Context {
-    pub fn new(config: &Config) -> Context {
+    pub fn new(config: &Config, tor_client: Arc<TorClient<PreferredRuntime>>) -> Context {
         Context {
             registered: RwLock::new(None),
             config: RwLock::new(config.clone()),
@@ -33,6 +37,8 @@ impl Context {
                     .unwrap_or_else(|| format!("Anon#{:X}", random::<u16>())),
             ),
             is_focused: AtomicBool::new(true),
+            tor_client,
+            tested_address: RwLock::new(String::from(""))
         }
     }
 
@@ -100,7 +106,7 @@ macro_rules! connect_rac {
     ($ctx:ident) => {
         &mut connect(
             &$ctx.config(|o| o.host.clone()),
-            $ctx.config(|o| o.proxy.clone()),
-        )?
+            $ctx.tor_client.clone(),
+        ).await?
     };
 }

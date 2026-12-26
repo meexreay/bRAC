@@ -12,7 +12,6 @@ better RAC client
 - coloring usernames by their clients (CRAB, clRAC, Mefidroniy, etc.)
 - many command-line options (see --help)
 - rich configuration (--config-path to get file path)
-- RACS/WRACS compatible (ex: wracs://meex.lol)
 - reading messages chunked (less traffic usage)
 
 ![screenshot](misc/image.png)
@@ -31,15 +30,9 @@ git clone https://github.com/MeexReay/bRAC.git
 cd bRAC
 ```
 
-4. Run with Cargo
+4. Build with Cargo
 ```bash
-cargo build -r # build release (target/release/bRAC) 
-cargo run -r # build and run
-```
-
-5. (Optional) Install it!
-```bash
-make install
+cargo build -r
 ```
 
 Read more about that on the [compiling docs](docs/compiling.md).
@@ -58,6 +51,12 @@ nix run github:meexreay/bRAC # build and run
 -->
 
 ## Quirks idk
+
+### Run in firejail
+
+```bash
+firejail --profile=./firejail.profile --whitelist=${PWD} ${PWD}/target/debug/bRAC
+```
 
 ### Chat commands
 
