@@ -8,11 +8,6 @@ use bRAC::proto::{connect, read_messages, send_message};
 use clap::Parser;
 
 fn main() {
-    #[cfg(feature = "winapi")]
-    unsafe {
-        winapi::um::wincon::FreeConsole()
-    };
-
     let args = Args::parse();
 
     let config_path = get_config_path();
